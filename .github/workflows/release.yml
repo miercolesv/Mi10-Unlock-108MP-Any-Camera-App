@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Check the tag matches module.prop
+        run: |
+          VER=$(sed -n 's/^version=//p' module/module.prop)
+          if [ "$VER" != "$GITHUB_REF_NAME" ]; then
+            echo "module.prop says $VER but the tag is $GITHUB_REF_NAME"; exit 1
+          fi
+
+      - name: Build module zip and RAW Probe
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          ./build.sh rawprobe
+          ls -la out
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES=".github/release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTES" ]; then ARGS=(--notes-file "$NOTES"); else ARGS=(--generate-notes); fi
+          gh release create "$GITHUB_REF_NAME" out/Mi10_QCFA_shim_*.zip out/RawProbe.apk \
+            --title "$GITHUB_REF_NAME: 108MP in any camera app" "${ARGS[@]}"
