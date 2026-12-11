@@ -1,8 +1,11 @@
 name: Release
 
+# Runs when a version tag (v*) is pushed, or by hand: Actions -> Release -> Run workflow.
+# Run by hand, the release tag is the version in module/module.prop (e.g. v0.7).
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -18,12 +21,13 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Check the tag matches module.prop
+      - name: Pick the release tag
         run: |
           VER=$(sed -n 's/^version=//p' module/module.prop)
-          if [ "$VER" != "$GITHUB_REF_NAME" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$VER" != "$GITHUB_REF_NAME" ]; then
             echo "module.prop says $VER but the tag is $GITHUB_REF_NAME"; exit 1
           fi
+          echo "TAG=$VER" >> "$GITHUB_ENV"
 
       - name: Build module zip and RAW Probe
         run: |
@@ -35,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          NOTES=".github/release-notes/${GITHUB_REF_NAME}.md"
+          NOTES=".github/release-notes/${TAG}.md"
           if [ -f "$NOTES" ]; then ARGS=(--notes-file "$NOTES"); else ARGS=(--generate-notes); fi
-          gh release create "$GITHUB_REF_NAME" out/Mi10_QCFA_shim_*.zip out/RawProbe.apk \
-            --title "$GITHUB_REF_NAME: 108MP in any camera app" "${ARGS[@]}"
+          gh release create "$TAG" out/Mi10_QCFA_shim_*.zip out/RawProbe.apk \
+            --target "$GITHUB_SHA" --title "$TAG: 108MP in any camera app" "${ARGS[@]}"
