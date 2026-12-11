@@ -1,0 +1,277 @@
+    // Stream combinations used by the vendor-mode probe and scan
+    private static final String[] COMBO_NAMES = {"",
+            "YUV small + 108MP RAW", "108MP RAW only", "YUV small + 108MP YUV",
+            "YUV small + 108MP JPEG", "YUV small + 27MP RAW"};
+    private int combo = 1;
+
+    private void startProbe() {
+        if (busy) { log("A test is still running; wait or press STOP."); return; }
+        final int mode;
+        try {
+            mode = Integer.parseInt(probeHex.getText().toString().trim(), 16);
+        } catch (NumberFormatException e) {
+            log("Enter the mode as hex, e.g. 80F8");
+            return;
+        }
+        busy = true;
+        stopScan = false;
+        final int c = combo;
+        work.post(() -> {
+            try {
+                CameraCharacteristics ch = cameraManager.getCameraCharacteristics(cameraId);
+                log(String.format(Locale.US, "\n=== Probe mode 0x%04X, combo %d (%s) ===", mode, c, COMBO_NAMES[c]));
+                String r = attempt(ch, mode, c, true);
+                log("=== Probe result: " + r + " ===");
+            } catch (Throwable t) {
+                log("PROBE ERROR: " + t);
+                Log.e(TAG, "probe failed", t);
+            } finally {
+                busy = false;
+            }
+        });
+    }
+
+    /** Tries every operating mode in [from, to] with the selected stream combination. */
+    private void runScan(int from, int to) throws Exception {
+        CameraCharacteristics ch = cameraManager.getCameraCharacteristics(cameraId);
+        final int c = combo;
+        log(String.format(Locale.US, "\n=== Scan 0x%04X-0x%04X on camera %s, combo %d (%s) ===",
+                from, to, cameraId, c, COMBO_NAMES[c]));
+        List<String> accepted = new ArrayList<>();
+        List<String> crashed = new ArrayList<>();
+        int rejected = 0, errors = 0;
+        long t0 = System.currentTimeMillis();
+        for (int mode = from; mode <= to && !stopScan; mode++) {
+            String hex = String.format(Locale.US, "0x%04X", mode);
+            String r = attempt(ch, mode, c, false);
+            if (r.startsWith("REJECTED")) rejected++;
+            else if (r.startsWith("ACCEPTED")) accepted.add(hex + " " + r);
+            else if (r.startsWith("CRASH")) crashed.add(hex);
+            else if (r.startsWith("OPENFAIL")) { log(hex + ": camera did not come back - stopping scan"); break; }
+            else errors++;
+            if ((mode - from) % 16 == 15) log(String.format(Locale.US,
+                    "...up to %s: %d accepted, %d crashed, %d rejected, %d other (%d s)",
+                    hex, accepted.size(), crashed.size(), rejected, errors, (System.currentTimeMillis() - t0) / 1000));
+        }
+        log("=== Scan finished" + (stopScan ? " (stopped)" : "") + ": " + accepted.size() + " accepted, "
+                + crashed.size() + " crashed, " + rejected + " rejected, " + errors + " other ===");
+        for (String a : accepted) log("  accepted " + a);
+        if (!crashed.isEmpty()) log("  crashed (HAL knows these modes): " + crashed);
+    }
+
+    /**
+     * One attempt: open camera, configure the chosen streams with the given operating mode,
+     * classify the answer, and on acceptance try one capture of the big stream.
+     * Returns ACCEPTED..., REJECTED, CRASH..., OPENFAIL or ERROR...
+     */
+    private String attempt(CameraCharacteristics ch, int mode, int c, boolean verbose) throws Exception {
+        String hex = String.format(Locale.US, "0x%04X", mode);
+        StreamConfigurationMap map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+        List<Size> rawAll = new ArrayList<>();
+        Size[] rn = map.getOutputSizes(ImageFormat.RAW_SENSOR), rh = map.getHighResolutionOutputSizes(ImageFormat.RAW_SENSOR);
+        if (rn != null) rawAll.addAll(Arrays.asList(rn));
+        if (rh != null) rawAll.addAll(Arrays.asList(rh));
+        Size[] rawSizes = rawAll.toArray(new Size[0]);
+        Size full = largest(rawSizes);                       // 12032x9024 with the module active
+        Size binned = largestUpTo(rawSizes, 6100, false);    // 6016x4512
+        Size small = largestUpTo(map.getOutputSizes(ImageFormat.YUV_420_888), 1280, true);
+        if (small == null) small = new Size(640, 480);
+
+        int bigFormat;
+        Size bigSize;
+        switch (c) {
+            case 3: bigFormat = ImageFormat.YUV_420_888; bigSize = full; break;
+            case 4: bigFormat = ImageFormat.JPEG; bigSize = full; break;
+            case 5: bigFormat = ImageFormat.RAW_SENSOR; bigSize = binned != null ? binned : full; break;
+            default: bigFormat = ImageFormat.RAW_SENSOR; bigSize = full; break;
+        }
+        boolean withSmall = c != 2;
+        if (verbose) log("Streams: " + (withSmall ? "YUV " + small + " + " : "") + fmtName(bigFormat) + " " + bigSize);
+
+        ImageReader big = ImageReader.newInstance(bigSize.getWidth(), bigSize.getHeight(), bigFormat, 1);
+        ImageReader smallR = null;
+        if (withSmall) {
+            smallR = ImageReader.newInstance(small.getWidth(), small.getHeight(), ImageFormat.YUV_420_888, 3);
+            smallR.setOnImageAvailableListener(r -> { Image i = r.acquireLatestImage(); if (i != null) i.close(); }, cb);
+        }
+
+        CameraDevice dev = openWithRetry();
+        if (dev == null) {
+            big.close();
+            if (smallR != null) smallR.close();
+            return "OPENFAIL";
+        }
+
+        AtomicReference<CameraCaptureSession> sessRef = new AtomicReference<>();
+        StringBuffer why = new StringBuffer();
+        CountDownLatch latch = new CountDownLatch(1);
+        List<android.hardware.camera2.params.OutputConfiguration> outs = new ArrayList<>();
+        if (smallR != null) outs.add(new android.hardware.camera2.params.OutputConfiguration(smallR.getSurface()));
+        outs.add(new android.hardware.camera2.params.OutputConfiguration(big.getSurface()));
+        try {
+            android.hardware.camera2.params.SessionConfiguration sc = new android.hardware.camera2.params.SessionConfiguration(
+                    mode, outs, cb::post, new CameraCaptureSession.StateCallback() {
+                @Override public void onConfigured(CameraCaptureSession s) { sessRef.set(s); latch.countDown(); }
+                @Override public void onConfigureFailed(CameraCaptureSession s) { why.append("[configure failed]"); latch.countDown(); }
+            });
+            dev.createCaptureSession(sc);
+            if (!latch.await(10, TimeUnit.SECONDS)) why.append("[no answer in 10 s]");
+        } catch (Throwable e) {
+            why.append("[").append(e.getClass().getSimpleName()).append(": ").append(e.getMessage()).append("]");
+        }
+
+        String result;
+        CameraCaptureSession sess = sessRef.get();
+        if (sess != null) {
+            log(hex + ": ACCEPTED (" + COMBO_NAMES[c] + ") - trying one capture");
+            result = "ACCEPTED " + captureBig(dev, sess, big, bigFormat, smallR == null ? null : smallR.getSurface(), ch, mode, c);
+        } else {
+            String w = why.toString();
+            if (w.contains("-32") || w.contains("Broken pipe") || w.contains("DISCONNECTED") || w.contains("disconnected")) {
+                result = "CRASH " + w;
+                log(hex + ": CRASH - the HAL died on this mode " + w);
+            } else if (w.contains("-38") || w.contains("configure failed")) {
+                result = "REJECTED";
+                if (verbose) log(hex + ": rejected " + w);
+            } else {
+                result = "ERROR " + w;
+                log(hex + ": " + w);
+            }
+        }
+        cleanup(sess, dev, big, smallR, null);
+        return result;
+    }
+
+    private static String fmtName(int f) {
+        return f == ImageFormat.RAW_SENSOR ? "RAW" : f == ImageFormat.JPEG ? "JPEG" : f == ImageFormat.YUV_420_888 ? "YUV" : ("fmt" + f);
+    }
+
+    private CameraDevice openWithRetry() throws InterruptedException {
+        // After a HAL crash the camera provider takes a while to restart: keep trying for about 45 s
+        for (int attempt = 0; attempt < 15; attempt++) {
+            AtomicReference<CameraDevice> devRef = new AtomicReference<>();
+            CountDownLatch openLatch = new CountDownLatch(1);
+            try {
+                cameraManager.openCamera(cameraId, new CameraDevice.StateCallback() {
+                    @Override public void onOpened(CameraDevice d) { devRef.set(d); openLatch.countDown(); }
+                    @Override public void onDisconnected(CameraDevice d) { d.close(); openLatch.countDown(); }
+                    @Override public void onError(CameraDevice d, int e) { d.close(); openLatch.countDown(); }
+                }, cb);
+                openLatch.await(8, TimeUnit.SECONDS);
+            } catch (Throwable e) {
+                Log.w(TAG, "open failed", e);
+            }
+            if (devRef.get() != null) {
+                if (attempt > 0) log("  camera is back after " + (attempt * 3) + " s");
+                return devRef.get();
+            }
+            if (attempt == 0) log("  camera unavailable (HAL restarting?), waiting...");
+            Thread.sleep(3000);
+        }
+        return null;
+    }
+
+    /** One capture of the big stream in a configured session; saves the result; returns a short summary. */
+    private String captureBig(CameraDevice dev, CameraCaptureSession sess, ImageReader big, int fmt, Surface small,
+                              CameraCharacteristics ch, int mode, int c) {
+        AtomicReference<Image> img = new AtomicReference<>();
+        AtomicReference<TotalCaptureResult> res = new AtomicReference<>();
+        AtomicReference<String> fail = new AtomicReference<>();
+        CountDownLatch il = new CountDownLatch(1), rl = new CountDownLatch(1);
+        big.setOnImageAvailableListener(r -> {
+            Image i = r.acquireNextImage();
+            if (i != null && img.compareAndSet(null, i)) il.countDown(); else if (i != null) i.close();
+        }, cb);
+        try {
+            CaptureRequest.Builder rb = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            rb.addTarget(big.getSurface());
+            if (small != null) {
+                CaptureRequest.Builder pb = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                pb.addTarget(small);
+                sess.setRepeatingRequest(pb.build(), null, cb);
+                Thread.sleep(1500);
+                rb.addTarget(small);
+            } else {
+                long exp = PRESETS[preset][0];
+                int iso = (int) PRESETS[preset][1];
+                rb.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_OFF);
+                rb.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+                rb.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp);
+                rb.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
+                rb.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(exp, 100_000_000L));
+            }
+            if (fmt == ImageFormat.JPEG) rb.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+            long tc = System.currentTimeMillis();
+            sess.capture(rb.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult t) { res.set(t); rl.countDown(); }
+                @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
+                    fail.set("capture failed reason=" + f.getReason()); il.countDown(); rl.countDown();
+                }
+            }, cb);
+            boolean gi = il.await(CAPTURE_TIMEOUT_S, TimeUnit.SECONDS);
+            rl.await(3, TimeUnit.SECONDS);
+            long dt = System.currentTimeMillis() - tc;
+            if (fail.get() != null) { log("  " + fail.get()); return fail.get(); }
+            if (!gi || img.get() == null) { log("  TIMEOUT: no frame in " + CAPTURE_TIMEOUT_S + " s"); return "timeout"; }
+            Image i = img.get();
+            String s = fmtName(fmt) + " frame " + i.getWidth() + "x" + i.getHeight() + " in " + dt + " ms";
+            log("  OK: " + s);
+            String tag = String.format(Locale.US, "x%04X_c%d", mode, c);
+            if (fmt == ImageFormat.RAW_SENSOR && res.get() != null) saveDng(ch, res.get(), i, 1000 + c);
+            else if (fmt == ImageFormat.JPEG) saveJpeg(i, tag);
+            else if (fmt == ImageFormat.YUV_420_888) saveLuma(i, tag);
+            i.close();
+            return s;
+        } catch (Throwable t) {
+            log("  capture error: " + t);
+            return "error " + t.getClass().getSimpleName();
+        }
+    }
+
+    private void saveJpeg(Image img, String tag) {
+        String name = "RAWPROBE_" + tag + "_" + img.getWidth() + "x" + img.getHeight() + "_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
+        try {
+            java.nio.ByteBuffer b = img.getPlanes()[0].getBuffer();
+            byte[] data = new byte[b.remaining()];
+            b.get(data);
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+            cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+            cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/RawProbe");
+            Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) { os.write(data); }
+            log("  Saved Pictures/RawProbe/" + name + " (" + (data.length / 1024) + " KB)");
+        } catch (Throwable t) {
+            log("  Saving JPEG failed: " + t);
+        }
+    }
+
+    /** Saves the brightness (Y) plane of a YUV frame as an 8-bit PGM image: enough to judge real detail. */
+    private void saveLuma(Image img, String tag) {
+        String name = "RAWPROBE_" + tag + "_" + img.getWidth() + "x" + img.getHeight() + "_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + "_luma.pgm";
+        try {
+            Image.Plane p = img.getPlanes()[0];
+            java.nio.ByteBuffer b = p.getBuffer();
+            int w = img.getWidth(), h = img.getHeight(), rs = p.getRowStride(), ps = p.getPixelStride();
+            Uri uri = insertDownload(name, "image/x-portable-graymap");
+            byte[] row = new byte[w];
+            try (OutputStream os = new java.io.BufferedOutputStream(getContentResolver().openOutputStream(uri), 1 << 20)) {
+                os.write(("P5\n" + w + " " + h + "\n255\n").getBytes("US-ASCII"));
+                for (int y = 0; y < h; y++) {
+                    if (ps == 1) {
+                        b.position(y * rs);
+                        b.get(row, 0, w);
+                    } else {
+                        for (int x = 0; x < w; x++) row[x] = b.get(y * rs + x * ps);
+                    }
+                    os.write(row);
+                }
+            }
+            log("  Saved Download/RawProbe/" + name);
+        } catch (Throwable t) {
+            log("  Saving luma image failed: " + t);
+        }
+    }
+

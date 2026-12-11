@@ -1,0 +1,6 @@
+id=pixel8_50mp_probe
+name=Pixel 8 50MP probe
+version=v0.1
+versionCode=1
+author=pixel8-50mp
+description=Tests the camera HAL's own 50MP / remosaic debug switches on the Pixel 8 (shiba). Applies nothing at boot until you pick a working set with: su -c sh /data/adb/modules/pixel8_50mp_probe/probe.sh keep N

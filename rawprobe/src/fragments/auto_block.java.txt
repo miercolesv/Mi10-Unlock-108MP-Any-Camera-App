@@ -1,0 +1,162 @@
+
+    // ---------------------------------------------------------------- automatic test matrix (uses root)
+
+    private volatile String stage = "idle";
+    private volatile String autoTags = null;   // when set, replaces the tag text box
+    private boolean haveRoot = false;
+
+    /** Runs a shell command as root; returns its output (stdout+stderr), or null when su is unavailable. */
+    private String su(String cmd, long timeoutMs) {
+        try {
+            Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
+            StringBuilder out = new StringBuilder();
+            Thread reader = new Thread(() -> {
+                try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
+                    String l;
+                    while ((l = r.readLine()) != null) synchronized (out) { out.append(l).append('\n'); }
+                } catch (Throwable ignored) { }
+            }, "su-reader");
+            reader.start();
+            if (!p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) { p.destroy(); }
+            reader.join(2000);
+            synchronized (out) { return out.toString(); }
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static final java.util.regex.Pattern KEEP = java.util.regex.Pattern.compile(
+            "CHIUSECASE.*(ERROR|Failed|failed|graph|Graph|Usecase|usecase|snapshot|Snapshot|remosaic|Remosaic|QuadCFA|QCFA)"
+                    + "|CamX.*\\[ERROR\\]\\[(HAL|CHI|CORE|SENSOR|ISP|JPEG|NODE)"
+                    + "|Camera3-Device|CameraDeviceClient|Camera3-OutputUtils|F DEBUG|Abort message|backtrace|#0[0-9] pc");
+    private static final java.util.regex.Pattern DROP = java.util.regex.Pattern.compile(
+            "distortionLevel|CHIWATERMARK|CHISIQ|MIBOKEH|MISEGMENT|IDisplayConfig|CAECLaser|NCS|facepp|DoFlickerFFT|ois data|PDAFInit|OISEIS|in error state|~MiNodeBase");
+
+    /** Grabs the camera-relevant part of the system log since the last clear. */
+    private String grabHalLog(int maxLines) {
+        String all = su("logcat -d -b main,system,crash -v time", 15000);
+        if (all == null) return "(no root: HAL log unavailable)";
+        StringBuilder b = new StringBuilder();
+        int n = 0;
+        for (String l : all.split("\n")) {
+            if (KEEP.matcher(l).find() && !DROP.matcher(l).find()) {
+                b.append("    ").append(l.length() > 260 ? l.substring(0, 260) : l).append('\n');
+                if (++n >= maxLines) { b.append("    ...(truncated)\n"); break; }
+            }
+        }
+        return n == 0 ? "    (no matching HAL lines)\n" : b.toString();
+    }
+
+    /** Kills cameraserver and the camera HAL so both restart clean. */
+    private void recoverCamera() {
+        if (!haveRoot) { log("  (no root: cannot restart the camera service)"); return; }
+        su("killall cameraserver; killall android.hardware.camera.provider@2.4-service_64; "
+                + "pkill -f camera.provider", 10000);
+        try { Thread.sleep(4000); waitForCamera(); } catch (InterruptedException ignored) { }
+    }
+
+    private static final String TAGS_REMOSAIC = "xiaomi.remosaic.enabled=1\nxiaomi.quadcfa.enabled=1";
+    private static final String TAGS_SUPERRES = "xiaomi.superResolution.enabled=1";
+    private static final String TAGS_PLAIN = "xiaomi.mfnr.enabled=0\nxiaomi.hdr.enabled=0\nxiaomi.swmf.enabled=0\n"
+            + "xiaomi.supernight.enabled=0\nxiaomi.SoftIsp.enabled=0\ncom.xiaomi.algo.mfnrEnable=0";
+    private static final String[][] AUTO_TAGSETS = {
+            {"none", ""},
+            {"remosaic", TAGS_REMOSAIC},
+            {"superRes", TAGS_SUPERRES},
+            {"remosaic+plain", TAGS_REMOSAIC + "\n" + TAGS_PLAIN},
+            {"superRes+plain", TAGS_SUPERRES + "\n" + TAGS_PLAIN},
+            {"remosaic+superRes+plain", TAGS_REMOSAIC + "\n" + TAGS_SUPERRES + "\n" + TAGS_PLAIN},
+            {"remosaic+mfnr", TAGS_REMOSAIC + "\nxiaomi.mfnr.enabled=1\ncom.xiaomi.algo.mfnrEnable=1"},
+    };
+    private static final int[] AUTO_MODES = {0x8000, 0x80F8};
+    private static final int[] AUTO_COMBOS = {7, 6};
+
+    private void startAuto() {
+        if (busy) { log("A test is still running; wait or press STOP."); return; }
+        busy = true;
+        stopScan = false;
+        new Thread(() -> {
+            try {
+                runAuto();
+            } catch (Throwable t) {
+                log("AUTO ERROR: " + t);
+                Log.e(TAG, "auto failed", t);
+            } finally {
+                autoTags = null;
+                busy = false;
+            }
+        }, "probe-auto").start();
+    }
+
+    private void runAuto() throws Exception {
+        String idOut = su("id", 20000);
+        haveRoot = idOut != null && idOut.contains("uid=0");
+        log("\n##### AUTO TEST #####");
+        log(haveRoot ? "Root OK: HAL logs and automatic recovery enabled." : "No root (grant it in Magisk for logs/recovery). Continuing without.");
+        useSessionParams = true;
+        waitForCamera();
+        CameraCharacteristics ch = cameraManager.getCameraCharacteristics(cameraId);
+
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        Uri reportUri = insertDownload("autotest_" + stamp + ".txt", "text/plain");
+        StringBuilder report = new StringBuilder();
+        report.append("RAW Probe auto test ").append(stamp).append(", camera ").append(cameraId)
+                .append(", clientName=").append(clientField.getText()).append(", root=").append(haveRoot).append("\n\n");
+        List<String> summary = new ArrayList<>();
+        int total = AUTO_MODES.length * AUTO_COMBOS.length * AUTO_TAGSETS.length, n = 0;
+
+        outer:
+        for (int mode : AUTO_MODES) {
+            for (int c : AUTO_COMBOS) {
+                for (String[] ts : AUTO_TAGSETS) {
+                    if (stopScan) break outer;
+                    n++;
+                    String name = String.format(Locale.US, "[%d/%d] mode 0x%04X, combo %d (%s), tags %s",
+                            n, total, mode, c, COMBO_NAMES[c], ts[0]);
+                    log("\n" + name);
+                    autoTags = ts[1];
+                    if (haveRoot) su("logcat -c -b main,system,crash", 10000);
+
+                    AtomicReference<String> res = new AtomicReference<>();
+                    stage = "starting";
+                    final int fm = mode, fc = c;
+                    Thread t = new Thread(() -> {
+                        try { res.set(attempt(ch, fm, fc, true)); }
+                        catch (Throwable e) { res.set("ERROR " + e); }
+                    }, "probe-case");
+                    long t0 = System.currentTimeMillis();
+                    t.start();
+                    t.join(100_000);
+                    String r;
+                    if (t.isAlive()) {
+                        r = "HUNG during: " + stage;
+                        log("  !! " + r + " - restarting the camera service");
+                    } else {
+                        r = res.get();
+                    }
+                    long dt = (System.currentTimeMillis() - t0) / 1000;
+                    String hal = haveRoot ? grabHalLog(60) : "";
+                    if (t.isAlive() || (r != null && (r.startsWith("CRASH") || r.contains("rejected") || r.contains("frozen")))) {
+                        recoverCamera();
+                    }
+                    String line = String.format(Locale.US, "%-62s -> %s (%d s)", name.substring(name.indexOf(']') + 2), r, dt);
+                    summary.add(line);
+                    log("  RESULT: " + r);
+                    report.append("=== ").append(name).append("\n  RESULT: ").append(r).append(" (").append(dt).append(" s)\n")
+                            .append("  HAL log:\n").append(hal).append("\n");
+                    try (OutputStream os = getContentResolver().openOutputStream(reportUri, "wt")) {
+                        os.write(report.toString().getBytes("UTF-8"));
+                        os.write(("\n--- summary so far ---\n" + String.join("\n", summary) + "\n").getBytes("UTF-8"));
+                    } catch (Throwable e) {
+                        log("  (could not write report: " + e + ")");
+                    }
+                    if (r != null && r.startsWith("ACCEPTED") && r.contains("12032x9024")) {
+                        log("  *** 108MP FRAME CAPTURED with this setting ***");
+                    }
+                }
+            }
+        }
+        log("\n##### AUTO TEST SUMMARY #####");
+        for (String s2 : summary) log(s2);
+        log("Full report with HAL logs: Download/RawProbe/autotest_" + stamp + ".txt");
+    }

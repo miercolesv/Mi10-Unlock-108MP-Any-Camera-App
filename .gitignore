@@ -1,0 +1,10 @@
+out/
+rawprobe/dl/
+rawprobe/out/
+rawprobe/keystore.p12
+shim/tests/build/
+camera-diff-work/
+__pycache__/
+*.so
+*.apk
+*.zip

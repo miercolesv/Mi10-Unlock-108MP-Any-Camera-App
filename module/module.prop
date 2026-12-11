@@ -1,0 +1,6 @@
+id=mi10_qcfa_shim
+name=Mi 10 108MP YUV/JPEG for camera apps (HAL shim)
+version=v0.7
+versionCode=7
+author=mi10-108mp
+description=Wraps the vendor camera HAL: lists 12032x9024 and 12032x6768 as YUV/JPEG for Camera2 apps, sizes and fixes the JPEG buffer, and runs 108MP sessions in the MIUI ultra-pixel mode (0x80F3). fullres.sh auto|always picks when the full-resolution readout is used. Disable the module to undo.
